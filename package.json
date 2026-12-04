@@ -7,6 +7,7 @@
   "scripts": {
     "test": "node --disable-warning=ExperimentalWarning --test",
     "build": "node scripts/check.mjs",
-    "acceptance": "node --disable-warning=ExperimentalWarning examples/acceptance.mjs"
+    "acceptance": "node --disable-warning=ExperimentalWarning examples/acceptance.mjs",
+    "permits": "node --disable-warning=ExperimentalWarning examples/permits.mjs"
   }
 }

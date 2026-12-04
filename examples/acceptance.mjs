@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { annex, main, neighbor, packet, policy, ready, stamp, terminal, unknownMAC } from './lab.mjs';
+import { annex, heartbeat, main, neighbor, packet, policy, prefix, ready, router, stamp, terminal, unknownMAC }
+  from './lab.mjs';
 
 const directory = mkdtempSync(join(tmpdir(), 'townlink-demo-'));
 const file = join(directory, 'verified.sqlite');
@@ -33,8 +34,66 @@ try {
   assert.deepEqual(history.periods.map(({ decision }) => decision.state), ['unobserved', 'ready', 'blocked', 'ready']);
   const verified = invoke('verify', {}, 12);
   assert.equal(verified.sequence, 6);
+
+  // 县里先给东镇一个父范围，两辆服务车各拿一半；随后收回，再改发新范围。
+  invoke('delegation', { id: 'county-parent', operator: 'clerk', site: main.site,
+    cidr: '2001:db8:10::/64', activeFrom: stamp(12), activeThrough: stamp(40) }, 12);
+  invoke('allocation', { id: 'van-north', operator: 'clerk', site: main.site, segment: main.segment,
+    vehicle: 'van-north', delegation: 'county-parent', cidr: '2001:db8:10::/65', activeFrom: stamp(13) }, 13);
+  const south = invoke('allocation', { id: 'van-south', operator: 'clerk', site: main.site, segment: main.segment,
+    vehicle: 'van-south', delegation: 'county-parent', cidr: '2001:db8:10:0:8000::/65',
+    activeFrom: stamp(13) }, 14);
+  assert.equal(south.window.until, stamp(40));
+  const overlapping = { id: 'van-intruder', operator: 'clerk', site: main.site, segment: main.segment,
+    vehicle: 'van-intruder', delegation: 'county-parent', cidr: '2001:db8:10::/66',
+    activeFrom: stamp(13) };
+  let refused = null;
+  try { invoke('allocation', overlapping, 15); } catch (error) { refused = JSON.parse(error.message.split(' ').at(-1)); }
+  assert.equal(refused?.error, 'allocation_overlap');
+  const halves = packet('halves', [
+    router('north-router', 14, { prefixes: [prefix({ prefix: '2001:db8:10::/65' })] }),
+    router('south-router', 14, { prefixes: [prefix({ prefix: '2001:db8:10:0:8000::/65' })] }),
+    neighbor('north-neighbor', 14), heartbeat('north-beat', 14),
+  ]);
+  invoke('capture', halves, 15);
+  const permitted = invoke('permits', main, 15);
+  assert.equal(permitted.ranges[0].permit, 'active');
+  assert.deepEqual(permitted.ranges[0].bases[0].allocations, ['van-north', 'van-south']);
+
+  const closed = invoke('delegation-close', { id: 'county-parent', operator: 'clerk',
+    effectiveAt: stamp(20), note: '县里缩短委派' }, 20);
+  assert.deepEqual(closed.affected.map(({ safeThrough }) => safeThrough), [stamp(20), stamp(20)]);
+  invoke('capture', packet('late-vans', [router('late-north', 21,
+    { prefixes: [prefix({ prefix: '2001:db8:10::/65' })] }), heartbeat('late-beat', 21)]), 22);
+  const stale = invoke('status', { scope: main }, 22);
+  assert.equal(stale.advertised[0].permit, 'lapsed');
+  assert.equal(stale.advertised[0].kind, 'unbacked');
+  assert.ok(stale.unbacked.every(({ reason }) => reason === 'allocation'));
+
+  invoke('delegation', { id: 'county-renewed', operator: 'clerk', site: main.site,
+    cidr: '2001:db8:10::/64', activeFrom: stamp(22) }, 23);
+  const awaiting = invoke('permits', main, 23);
+  assert.equal(awaiting.ranges[0].permit, 'lapsed');
+  assert.deepEqual(awaiting.ranges[0].candidates.map(({ allocation, sources }) => ({
+    allocation, candidates: sources.map(({ id, chosen }) => ({ id, chosen })) })), [{
+    allocation: 'van-north', candidates: [{ id: 'county-renewed', chosen: false }] }, {
+    allocation: 'van-south', candidates: [{ id: 'county-renewed', chosen: false }] }]);
+  assert.deepEqual(awaiting.ranges[0].candidates.at(-1).sources.map(({ id }) => id), ['county-renewed']);
+  // 只有另一网点不受影响。
+  invoke('delegation', { id: 'county-west', operator: 'clerk', site: annex.site,
+    cidr: '2001:db8:20::/64', activeFrom: stamp(12) }, 24);
+  invoke('allocation', { id: 'van-west', operator: 'clerk', site: annex.site, segment: annex.segment,
+    vehicle: 'van-west', delegation: 'county-west', cidr: '2001:db8:20::/64', activeFrom: stamp(13) }, 25);
+  invoke('capture', ready('west-ready', 24), 26);
+  assert.equal(invoke('permits', annex, 26).ranges[0].permit, 'active');
+  const final = invoke('verify', {}, 27);
+  assert.equal(final.delegations, 3);
+  assert.equal(final.allocations, 3);
   console.log(JSON.stringify({ initial: initial.state, detected: alert.state, recovered: resolution.decision,
-    historicalStates: history.periods.length, verifiedOperations: verified.sequence }));
+    historicalStates: history.periods.length, verifiedOperations: verified.sequence,
+    vanPermits: permitted.ranges[0].permit, revokedPermit: stale.advertised[0].kind,
+    renewedCandidates: awaiting.ranges[0].candidates.length, westUnaffected: invoke('status',
+      { scope: annex }, 26).state, finalVolume: final.allocations }));
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
